@@ -13,6 +13,7 @@ const displayOauthUrl = document.getElementById('display-oauth-url');
 const displayLocalhostUrl = document.getElementById('display-localhost-url');
 const displayStatus = document.getElementById('display-status');
 const statusBar = document.getElementById('status-bar');
+const selectMailProvider = document.getElementById('select-mail-provider');
 const inputEmail = document.getElementById('input-email');
 const inputPassword = document.getElementById('input-password');
 const btnFetchEmail = document.getElementById('btn-fetch-email');
@@ -82,6 +83,9 @@ async function restoreState() {
     }
     if (state.email) {
       inputEmail.value = state.email;
+    }
+    if (state.mailProvider) {
+      selectMailProvider.value = state.mailProvider;
     }
     syncPasswordField(state);
     inputVpsUrl.value = state.vpsUrl || DEFAULT_VPS_URL;
@@ -282,27 +286,31 @@ function escapeHtml(text) {
   return div.innerHTML;
 }
 
-async function fetchTempMailEmail() {
+async function fetchMailboxEmail() {
   const defaultLabel = 'Auto';
   btnFetchEmail.disabled = true;
   btnFetchEmail.textContent = '...';
 
   try {
     const response = await chrome.runtime.sendMessage({
-      type: 'FETCH_TEMP_MAIL_EMAIL',
+      type: 'FETCH_MAILBOX_EMAIL',
       source: 'sidepanel',
-      payload: { generateNew: true },
+      payload: {
+        generateNew: true,
+        provider: selectMailProvider.value,
+      },
     });
 
     if (response?.error) {
       throw new Error(response.error);
     }
     if (!response?.email) {
-      throw new Error('Temp Mail email was not returned.');
+      throw new Error('Mailbox email was not returned.');
     }
 
     inputEmail.value = response.email;
-    showToast(`已获取邮箱 ${response.email}`, 'success', 2500);
+    const providerLabel = response.providerLabel || '邮箱';
+    showToast(`已获取 ${providerLabel} 邮箱 ${response.email}`, 'success', 2500);
     return response.email;
   } catch (err) {
     showToast(`自动获取邮箱失败：${err.message}`, 'error');
@@ -321,6 +329,7 @@ async function syncPanelInputsToState() {
   const email = inputEmail.value.trim();
   const vpsUrl = inputVpsUrl.value.trim();
   const customPassword = inputPassword.value;
+  const mailProvider = selectMailProvider.value;
 
   if (email) {
     await chrome.runtime.sendMessage({ type: 'SAVE_EMAIL', source: 'sidepanel', payload: { email } });
@@ -329,7 +338,7 @@ async function syncPanelInputsToState() {
   await chrome.runtime.sendMessage({
     type: 'SAVE_SETTING',
     source: 'sidepanel',
-    payload: { vpsUrl, customPassword },
+    payload: { vpsUrl, customPassword, mailProvider },
   });
 }
 
@@ -356,7 +365,7 @@ document.querySelectorAll('.step-btn').forEach(btn => {
 });
 
 btnFetchEmail.addEventListener('click', async () => {
-  await fetchTempMailEmail().catch(() => {});
+  await fetchMailboxEmail().catch(() => {});
 });
 
 btnTogglePassword.addEventListener('click', () => {
@@ -406,7 +415,7 @@ btnAutoContinue.addEventListener('click', async () => {
   if (autoContinueMode === 'email') {
     const email = inputEmail.value.trim();
     if (!email) {
-      showToast('Please fetch or paste a Temp Mail email first!', 'warn');
+      showToast('Please fetch or paste a mailbox email first!', 'warn');
       return;
     }
     autoContinueBar.style.display = 'none';
@@ -475,6 +484,14 @@ inputPassword.addEventListener('change', async () => {
   });
 });
 
+selectMailProvider.addEventListener('change', async () => {
+  await chrome.runtime.sendMessage({
+    type: 'SAVE_SETTING',
+    source: 'sidepanel',
+    payload: { mailProvider: selectMailProvider.value },
+  });
+});
+
 // ============================================================
 // Listen for Background broadcasts
 // ============================================================
@@ -526,13 +543,16 @@ chrome.runtime.onMessage.addListener((message) => {
       document.querySelectorAll('.step-status').forEach(el => el.textContent = '');
       updateStopButtonState(false);
       autoContinueMode = 'email';
-      autoContinueHint.textContent = 'Use Auto to fetch a Temp Mail email, or paste manually, then continue';
+      autoContinueHint.textContent = 'Use Auto to fetch a mailbox email, or paste manually, then continue';
       updateProgressCounter();
       btnWorkflowContinue.disabled = true;
       break;
     }
 
     case 'DATA_UPDATED': {
+      if (message.payload.mailProvider) {
+        selectMailProvider.value = message.payload.mailProvider;
+      }
       if (message.payload.email) {
         inputEmail.value = message.payload.email;
       }
@@ -557,7 +577,7 @@ chrome.runtime.onMessage.addListener((message) => {
         case 'waiting_email':
       autoContinueBar.style.display = 'flex';
       autoContinueMode = 'email';
-      autoContinueHint.textContent = 'Use Auto to fetch a Temp Mail email, or paste manually, then continue';
+      autoContinueHint.textContent = 'Use Auto to fetch a mailbox email, or paste manually, then continue';
       btnAutoRun.innerHTML = `Paused${runLabel}`;
       btnWorkflowContinue.disabled = true;
       updateStopButtonState(true);
@@ -573,7 +593,7 @@ chrome.runtime.onMessage.addListener((message) => {
       btnAutoRun.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> Auto';
       autoContinueBar.style.display = 'none';
       autoContinueMode = 'email';
-      autoContinueHint.textContent = 'Use Auto to fetch a Temp Mail email, or paste manually, then continue';
+      autoContinueHint.textContent = 'Use Auto to fetch a mailbox email, or paste manually, then continue';
       updateStopButtonState(false);
       refreshContinueButton();
       break;
@@ -583,7 +603,7 @@ chrome.runtime.onMessage.addListener((message) => {
       btnAutoRun.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> Auto';
       autoContinueBar.style.display = 'none';
       autoContinueMode = 'email';
-      autoContinueHint.textContent = 'Use Auto to fetch a Temp Mail email, or paste manually, then continue';
+      autoContinueHint.textContent = 'Use Auto to fetch a mailbox email, or paste manually, then continue';
       updateStopButtonState(false);
       refreshContinueButton();
       break;

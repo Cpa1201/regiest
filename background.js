@@ -3,10 +3,18 @@
 importScripts('data/names.js');
 
 const LOG_PREFIX = '[SimpleAuthFlow:bg]';
+const MAIL_PROVIDER_AUTO = 'auto';
+const MAIL_PROVIDER_TEMPMAIL = 'tempmail';
+const MAIL_PROVIDER_AWAMAIL = 'awamail';
+const DEFAULT_MAIL_PROVIDER = MAIL_PROVIDER_AUTO;
+const MAIL_PROVIDER_ORDER = [MAIL_PROVIDER_TEMPMAIL, MAIL_PROVIDER_AWAMAIL];
 const TEMP_MAIL_BASE_URL = 'https://temp-mail.app';
+const AWA_MAIL_BASE_URL = 'https://awamail.com';
 const TEMP_MAIL_LABEL = 'Temp Mail';
+const AWA_MAIL_LABEL = 'AwaMail';
 const TEMP_MAIL_PART = 'main';
 const TEMP_MAIL_EXPIRE_MINUTES = 1440;
+const AWA_MAIL_COOKIE_DOMAIN = 'awamail.com';
 const STOP_ERROR_MESSAGE = 'Flow stopped by user.';
 const HUMAN_STEP_DELAY_MIN = 700;
 const HUMAN_STEP_DELAY_MAX = 2200;
@@ -27,12 +35,15 @@ const DEFAULT_STATE = {
   autoRunCurrentRun: 0,
   autoRunTotalRuns: 1,
   oauthUrl: null,
+  mailProvider: DEFAULT_MAIL_PROVIDER,
+  activeMailProvider: null,
   email: null,
   password: null,
   accounts: [], // { email, password, createdAt }
   lastEmailTimestamp: null,
   tempMailVisitorId: null,
   seenTempMailMessageKeys: [],
+  seenAwaMailMessageKeys: [],
   localhostUrl: null,
   directAuthSuccess: false,
   flowStartTime: null,
@@ -82,6 +93,57 @@ async function setPasswordState(password) {
   broadcastDataUpdate({ password });
 }
 
+function normalizeMailProvider(value, fallback = DEFAULT_MAIL_PROVIDER) {
+  const normalized = String(value || '').trim().toLowerCase();
+  if ([MAIL_PROVIDER_AUTO, MAIL_PROVIDER_TEMPMAIL, MAIL_PROVIDER_AWAMAIL].includes(normalized)) {
+    return normalized;
+  }
+  return fallback;
+}
+
+function getMailProviderLabel(provider) {
+  switch (normalizeMailProvider(provider, '')) {
+    case MAIL_PROVIDER_TEMPMAIL:
+      return TEMP_MAIL_LABEL;
+    case MAIL_PROVIDER_AWAMAIL:
+      return AWA_MAIL_LABEL;
+    case MAIL_PROVIDER_AUTO:
+      return 'Auto';
+    default:
+      return 'Mailbox';
+  }
+}
+
+function getPreferredMailProviderOrder(provider) {
+  const normalized = normalizeMailProvider(provider);
+  if (normalized === MAIL_PROVIDER_AUTO) {
+    return [...MAIL_PROVIDER_ORDER];
+  }
+  return [normalized];
+}
+
+function inferMailProviderFromEmail(email) {
+  const domain = String(email || '').trim().toLowerCase().split('@')[1] || '';
+  if (domain === 'getmail.pics') {
+    return MAIL_PROVIDER_AWAMAIL;
+  }
+  return null;
+}
+
+function getEffectiveMailProvider(state) {
+  const activeProvider = normalizeMailProvider(state?.activeMailProvider, '');
+  if (activeProvider) {
+    return activeProvider;
+  }
+
+  const selectedProvider = normalizeMailProvider(state?.mailProvider);
+  if (selectedProvider !== MAIL_PROVIDER_AUTO) {
+    return selectedProvider;
+  }
+
+  return inferMailProviderFromEmail(state?.email) || MAIL_PROVIDER_ORDER[0];
+}
+
 async function resetState() {
   console.log(LOG_PREFIX, 'Resetting all state');
   // Preserve settings and persistent data across resets
@@ -93,6 +155,7 @@ async function resetState() {
     'tabRegistry',
     'vpsUrl',
     'customPassword',
+    'mailProvider',
   ]);
   await chrome.storage.session.clear();
   await chrome.storage.session.set({
@@ -104,6 +167,7 @@ async function resetState() {
     tabRegistry: prev.tabRegistry || {},
     vpsUrl: prev.vpsUrl || '',
     customPassword: prev.customPassword || '',
+    mailProvider: normalizeMailProvider(prev.mailProvider),
   });
 }
 
@@ -625,7 +689,13 @@ async function handleMessage(message, sender) {
       const updates = {};
       if (message.payload.vpsUrl !== undefined) updates.vpsUrl = message.payload.vpsUrl;
       if (message.payload.customPassword !== undefined) updates.customPassword = message.payload.customPassword;
+      if (message.payload.mailProvider !== undefined) {
+        updates.mailProvider = normalizeMailProvider(message.payload.mailProvider);
+      }
       await setState(updates);
+      if (updates.mailProvider) {
+        broadcastDataUpdate({ mailProvider: updates.mailProvider });
+      }
       return { ok: true };
     }
 
@@ -635,10 +705,14 @@ async function handleMessage(message, sender) {
       return { ok: true, email: message.payload.email };
     }
 
+    case 'FETCH_MAILBOX_EMAIL':
     case 'FETCH_TEMP_MAIL_EMAIL': {
       clearStopRequest();
-      const email = await fetchTempMailEmail(message.payload || {});
-      return { ok: true, email };
+      const result = await fetchConfiguredMailboxEmail({
+        ...(message.payload || {}),
+        ...(message.type === 'FETCH_TEMP_MAIL_EMAIL' ? { provider: MAIL_PROVIDER_TEMPMAIL } : {}),
+      });
+      return { ok: true, ...result };
     }
 
     case 'STOP_FLOW': {
@@ -933,11 +1007,14 @@ function getTempMailMessageKey(mail) {
 
   const fallbackKey = [
     mail?.from,
+    mail?.from_address,
     mail?.subject,
     mail?.date,
     mail?.createdAt,
     mail?.receivedAt,
     mail?.content,
+    mail?.text_content,
+    mail?.html_content,
   ].filter(Boolean).join('|');
 
   return fallbackKey || JSON.stringify(mail);
@@ -994,6 +1071,7 @@ function selectTempMailVerificationMessage(messages, options = {}) {
       mail?.from,
       mail?.sender,
       mail?.fromName,
+      mail?.from_address,
       mail?.from_email,
       mail?.mailFrom,
     ].filter(Boolean).join(' '));
@@ -1085,6 +1163,7 @@ async function fetchTempMailEmail(options = {}) {
   }
 
   await setState({
+    activeMailProvider: MAIL_PROVIDER_TEMPMAIL,
     tempMailVisitorId: visitorId,
     seenTempMailMessageKeys: generateNew ? [] : (state.seenTempMailMessageKeys || []),
     lastEmailTimestamp: generateNew ? null : state.lastEmailTimestamp,
@@ -1151,6 +1230,238 @@ async function pollTempMailInbox(step, payload = {}) {
   }
 
   throw new Error(`No matching verification email found in ${TEMP_MAIL_LABEL} after ${(maxAttempts * intervalMs / 1000).toFixed(0)}s.`);
+}
+
+function buildAwaMailUrl(path = '/', params = {}) {
+  const url = new URL(path, AWA_MAIL_BASE_URL);
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    url.searchParams.set(key, String(value));
+  }
+  return url.toString();
+}
+
+async function removeAwaMailSessionCookie() {
+  if (!chrome.cookies?.getAll) {
+    return;
+  }
+
+  const cookies = await chrome.cookies.getAll({ domain: AWA_MAIL_COOKIE_DOMAIN });
+  const sessionCookies = cookies.filter((cookie) => cookie.name === 'awamail_session');
+
+  for (const cookie of sessionCookies) {
+    const domain = String(cookie.domain || AWA_MAIL_COOKIE_DOMAIN).replace(/^\./, '');
+    const protocol = cookie.secure ? 'https' : 'http';
+    const url = `${protocol}://${domain}${cookie.path || '/'}`;
+    try {
+      await chrome.cookies.remove({
+        url,
+        name: cookie.name,
+        storeId: cookie.storeId,
+      });
+    } catch (error) {
+      console.warn(LOG_PREFIX, 'Failed to remove AwaMail session cookie:', error?.message || error);
+    }
+  }
+}
+
+function extractAwaMailEmailFromHtml(html) {
+  const source = String(html || '');
+  const match = source.match(/id=["']email-input["'][^>]*value=["']([^"']+)["']/i);
+  return normalizeMailText(match?.[1] || '');
+}
+
+async function bootstrapAwaMailSession(forceNew = false) {
+  if (forceNew) {
+    await removeAwaMailSessionCookie();
+  }
+
+  const response = await fetch(buildAwaMailUrl('/'), {
+    method: 'GET',
+    cache: 'no-store',
+    credentials: 'include',
+    headers: {
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    },
+  });
+
+  const rawText = await response.text();
+  if (!response.ok) {
+    throw new Error(`${AWA_MAIL_LABEL} bootstrap ${response.status}: ${rawText.slice(0, 200) || 'Request failed.'}`);
+  }
+
+  return rawText;
+}
+
+async function awaMailFetchJson(path, options = {}) {
+  const {
+    method = 'GET',
+    params = {},
+    headers = {},
+    body,
+  } = options;
+
+  const response = await fetch(buildAwaMailUrl(path, params), {
+    method,
+    cache: 'no-store',
+    credentials: 'include',
+    headers: {
+      Accept: 'application/json, text/javascript, */*; q=0.01',
+      Referer: `${AWA_MAIL_BASE_URL}/`,
+      'X-Requested-With': 'XMLHttpRequest',
+      ...headers,
+    },
+    ...(body !== undefined ? { body } : {}),
+  });
+
+  const rawText = await response.text();
+  let payload = null;
+  try {
+    payload = rawText ? JSON.parse(rawText) : null;
+  } catch {
+    throw new Error(`${AWA_MAIL_LABEL} API returned invalid JSON: ${rawText.slice(0, 200)}`);
+  }
+
+  if (!response.ok) {
+    const message = payload?.error || payload?.message || rawText.slice(0, 200) || 'Request failed.';
+    throw new Error(`${AWA_MAIL_LABEL} API ${response.status}: ${message}`);
+  }
+
+  return payload;
+}
+
+function normalizeAwaMailMessages(payload) {
+  if (Array.isArray(payload?.data?.emails)) return payload.data.emails;
+  if (Array.isArray(payload?.emails)) return payload.emails;
+  return [];
+}
+
+async function fetchAwaMailEmail(options = {}) {
+  throwIfStopped();
+  const { generateNew = true } = options;
+  const state = await getState();
+
+  await addLog(`${AWA_MAIL_LABEL}: ${generateNew ? 'requesting new mailbox' : 'loading current mailbox'}...`);
+
+  let email = '';
+
+  if (!generateNew) {
+    const html = await bootstrapAwaMailSession(false);
+    email = extractAwaMailEmailFromHtml(html);
+  }
+
+  if (!email) {
+    await bootstrapAwaMailSession(generateNew);
+    let result = await awaMailFetchJson('/welcome/change_mailbox', { method: 'POST' });
+    email = normalizeMailText(result?.data?.email_address || result?.data?.address || '');
+
+    if (generateNew && state.email && email && email === state.email) {
+      await bootstrapAwaMailSession(true);
+      result = await awaMailFetchJson('/welcome/change_mailbox', { method: 'POST' });
+      email = normalizeMailText(result?.data?.email_address || result?.data?.address || '');
+    }
+  }
+
+  if (!email) {
+    throw new Error(`${AWA_MAIL_LABEL} address not returned.`);
+  }
+
+  await setState({
+    activeMailProvider: MAIL_PROVIDER_AWAMAIL,
+    seenAwaMailMessageKeys: generateNew ? [] : (state.seenAwaMailMessageKeys || []),
+    lastEmailTimestamp: generateNew ? null : state.lastEmailTimestamp,
+  });
+  await setEmailState(email);
+  await addLog(`${AWA_MAIL_LABEL}: loaded ${email}`, 'ok');
+  return email;
+}
+
+async function pollAwaMailInbox(step, payload = {}) {
+  const {
+    senderFilters = [],
+    subjectFilters = [],
+    maxAttempts = 20,
+    intervalMs = 3000,
+    filterAfterTimestamp = 0,
+  } = payload;
+
+  const state = await getState();
+  const seenKeys = new Set(Array.isArray(state.seenAwaMailMessageKeys) ? state.seenAwaMailMessageKeys : []);
+  await addLog(`Step ${step}: Starting ${AWA_MAIL_LABEL} inbox poll (max ${maxAttempts} attempts)`);
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    throwIfStopped();
+    await addLog(`Polling ${AWA_MAIL_LABEL} inbox... attempt ${attempt}/${maxAttempts}`);
+
+    const inbox = await awaMailFetchJson('/welcome/get_emails');
+    const messages = normalizeAwaMailMessages(inbox);
+    const matched = selectTempMailVerificationMessage(messages, {
+      seenKeys,
+      senderFilters,
+      subjectFilters,
+      filterAfterTimestamp,
+    });
+
+    if (matched) {
+      seenKeys.add(matched.key);
+      const emailTimestamp = matched.timestamp || Date.now();
+      await setState({
+        activeMailProvider: MAIL_PROVIDER_AWAMAIL,
+        seenAwaMailMessageKeys: [...seenKeys].slice(-200),
+        lastEmailTimestamp: emailTimestamp,
+      });
+
+      await addLog(`Step ${step}: Code found: ${matched.code} (${matched.key.slice(0, 80)})`, 'ok');
+      return {
+        ok: true,
+        code: matched.code,
+        emailTimestamp,
+        mailId: matched.key,
+      };
+    }
+
+    if (attempt < maxAttempts) {
+      await sleepWithStop(intervalMs);
+    }
+  }
+
+  throw new Error(`No matching verification email found in ${AWA_MAIL_LABEL} after ${(maxAttempts * intervalMs / 1000).toFixed(0)}s.`);
+}
+
+async function fetchConfiguredMailboxEmail(options = {}) {
+  const state = await getState();
+  const providerOrder = getPreferredMailProviderOrder(options.provider || state.mailProvider);
+  const errors = [];
+
+  for (const provider of providerOrder) {
+    try {
+      const email = provider === MAIL_PROVIDER_AWAMAIL
+        ? await fetchAwaMailEmail(options)
+        : await fetchTempMailEmail(options);
+
+      await setState({ activeMailProvider: provider });
+      return {
+        email,
+        provider,
+        providerLabel: getMailProviderLabel(provider),
+      };
+    } catch (error) {
+      errors.push(`${getMailProviderLabel(provider)}: ${error.message}`);
+      if (providerOrder.length > 1) {
+        await addLog(`${getMailProviderLabel(provider)} unavailable, trying next provider: ${error.message}`, 'warn');
+      }
+    }
+  }
+
+  throw new Error(`All mailbox providers failed. ${errors.join(' | ')}`);
+}
+
+async function pollConfiguredMailboxInbox(step, payload = {}) {
+  const state = await getState();
+  const provider = getEffectiveMailProvider(state);
+  return provider === MAIL_PROVIDER_AWAMAIL
+    ? pollAwaMailInbox(step, payload)
+    : pollTempMailInbox(step, payload);
 }
 
 // ============================================================
@@ -1225,6 +1536,7 @@ async function prepareStateForFreshAutoRun(run) {
   const keepSettings = {
     vpsUrl: prevState.vpsUrl,
     customPassword: prevState.customPassword,
+    mailProvider: normalizeMailProvider(prevState.mailProvider),
     autoRunning: true,
     autoRunCurrentRun: run,
     autoRunTotalRuns,
@@ -1240,19 +1552,19 @@ async function ensureAutoRunEmail(run, totalRuns) {
 
   while (!emailReady) {
     try {
-      const tempMailEmail = await fetchTempMailEmail({ generateNew: true });
-      await addLog(`=== Run ${run}/${totalRuns} — Temp Mail ready: ${tempMailEmail} ===`, 'ok');
+      const result = await fetchConfiguredMailboxEmail({ generateNew: true });
+      await addLog(`=== Run ${run}/${totalRuns} — ${result.providerLabel} ready: ${result.email} ===`, 'ok');
       emailReady = true;
       autoRunResumeMode = null;
     } catch (err) {
-      await addLog(`Temp Mail auto-fetch failed: ${err.message}`, 'warn');
+      await addLog(`Mailbox auto-fetch failed: ${err.message}`, 'warn');
       break;
     }
   }
 
   if (emailReady) return true;
 
-  await addLog(`=== Run ${run}/${totalRuns} PAUSED: Fetch Temp Mail email or paste manually, then continue ===`, 'warn');
+  await addLog(`=== Run ${run}/${totalRuns} PAUSED: Fetch mailbox email automatically or paste manually, then continue ===`, 'warn');
   autoRunResumeMode = 'email';
   chrome.runtime.sendMessage({
     type: 'AUTO_RUN_STATUS',
@@ -1509,11 +1821,13 @@ async function pollVerificationCodeWithRetry(step, state, options) {
   const maxResendRounds = 3;
 
   for (let round = 0; round <= maxResendRounds; round++) {
-    await addLog(`Step ${step}: Polling ${TEMP_MAIL_LABEL} inbox...`);
+    const currentState = await getState();
+    const providerLabel = getMailProviderLabel(getEffectiveMailProvider(currentState));
+    await addLog(`Step ${step}: Polling ${providerLabel} inbox...`);
 
     let foundCode = null;
     try {
-      const result = await pollTempMailInbox(step, {
+      const result = await pollConfiguredMailboxInbox(step, {
         filterAfterTimestamp,
         senderFilters,
         subjectFilters,

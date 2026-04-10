@@ -8,6 +8,7 @@
     "tabs",
     "webNavigation",
     "debugger",
+    "cookies",
     "storage",
     "scripting",
     "activeTab"
